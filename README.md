@@ -48,6 +48,9 @@ Für KVV und VAG:
 ```bash
 curl -s "https://projekte.kvv-efa.de/sl3-alone/XML_STOPFINDER_REQUEST?outputFormat=JSON&type_sf=any&name_sf=*Hier Haltestellenname eintragen*" | grep -o '"id":"[^"]*"' | head -n 5
 ```
+```bash
+https://www.mvg.de/api/bgw-pt/v3/locations?query=*Hier Haltestellenname eintragen*
+```
 
 - **Haltestellen & Filter:** Gewünschte Haltestellen, Verkehrsmittel und Linien eintragen.
 - **Framebuffer & Touch:**
