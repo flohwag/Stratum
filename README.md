@@ -39,7 +39,9 @@ Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den Münchner Nahverkehr 
 
 **Konfiguration**
 Passe die Konstanten im oberen Bereich von mvg_display_V2_2.py (bzw. deiner Konfigurationssektion) an dein Setup an:
-**Haltestellen & Filter:** Gewünschte Haltestelle, Verkehrsmittel und Linien eintragen.
+
+**Haltestellen & Filter:** 
+Gewünschte Haltestelle, Verkehrsmittel und Linien eintragen.
 **Framebuffer & Touch:**
 FB_DEVICE = "/dev/fb1"
 TOUCH_SWAP_XY = True, TOUCH_INVERT_Y = True sowie Kalibrierungsgrenzen (300 bis 3800)
@@ -47,3 +49,16 @@ TOUCH_SWAP_XY = True, TOUCH_INVERT_Y = True sowie Kalibrierungsgrenzen (300 bis 
 BACKLIGHT_SYSFS = "" (erzwingt direkte GPIO-Steuerung, falls fb_ili9341/brightness die LEDs nicht schaltet)
 BACKLIGHT_GPIO = 18
 WAKE_SECONDS und NIGHT_UPDATE_SECONDS nach Bedarf anpassen
+
+**Verwendung:**
+**Manueller Start im Terminal:**
+python3 mvg_display_V2_2.py
+**Nachtmodus zu einer bestimmten Uhrzeit testen:**
+python3 mvg_display.py --at "2026-12-04 23:00"
+
+**Projektstruktur**
+Abfahrtsmonitor/
+├── kvv_display.py        # Abfahrtsmonitor für den KVV
+├── mvg_display.py        # Abfahrtsmonitor für die MVG (Pi 1 + SPI TFT)
+├── vag_display.py        # Abfahrtsmonitor für die VAG
+└── README.md             # Projektdokumentation
