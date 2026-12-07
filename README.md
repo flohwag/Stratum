@@ -1,6 +1,6 @@
 # Abfahrtsmonitor (KVV, MVG & VAG)
 
-Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den öffentlichen Nahverkehr (**KVV**, **MVG** und **VAG**), entwickelt für den **Raspberry Pi 1** mit einem **320 × 240 SPI-TFT-Touchscreen** (`fb_ili9341` und `ads7846`).
+Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den öffentlichen Nahverkehr (**KVV**, **MVG** und **VAG**), basierend auf der Idee von Fluddel94/MVG_Abfahrtsdisplay_E290 (ESP32/E-Ink), portiert auf Python & entwickelt für den **Raspberry Pi 1** mit einem **320 × 240 SPI-TFT-Touchscreen** (`fb_ili9341` und `ads7846`).
 
 ## Features
 
