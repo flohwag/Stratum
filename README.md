@@ -38,7 +38,11 @@ Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den Münchner Nahverkehr 
   (Je nach Setup können python3-pil, python3-rpi.gpio und python3-evdev auch direkt über apt installiert werden.)
 
 **Konfiguration**
-Passe die Konstanten im oberen Bereich von mvg_display_V2_2.py (bzw. deiner Konfigurationssektion) an dein Setup an:
+Passe die Konstanten im oberen Bereich von mvg_display.py (bzw. kvv_display.py und vag_display.py) an dein Setup an:
+
+Für KVV und VAG:
+curl -s "https://projekte.kvv-efa.de/sl3-alone/XML_STOPFINDER_REQUEST?outputFormat=JSON&type_sf=any&name_sf=*Hier Haltestellenname eintragen*" | grep -o '"id":"[^"]*"' | head -n 5
+"id":"7007302"
 
 **Haltestellen & Filter:** 
 Gewünschte Haltestelle, Verkehrsmittel und Linien eintragen.
