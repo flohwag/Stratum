@@ -62,3 +62,16 @@ Abfahrtsmonitor/
 ├── mvg_display.py        # Abfahrtsmonitor für die MVG (Pi 1 + SPI TFT)
 ├── vag_display.py        # Abfahrtsmonitor für die VAG
 └── README.md             # Projektdokumentation
+
+**Verwendung:**
+**Manueller Start im Terminal:**
+python3 mvg_display_V2_2.py
+**Nachtmodus zu einer bestimmten Uhrzeit testen:**
+python3 mvg_display.py --at "2026-12-04 23:00"
+
+**Projektstruktur**
+Abfahrtsmonitor/
+├── kvv_display.py        # Abfahrtsmonitor für den KVV
+├── mvg_display.py        # Abfahrtsmonitor für die MVG (Pi 1 + SPI TFT)
+├── vag_display.py        # Abfahrtsmonitor für die VAG
+└── README.md             # Projektdokumentation
