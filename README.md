@@ -1,4 +1,4 @@
-# MVG Abfahrtsmonitor (Raspberry Pi 1 + 2,8" SPI TFT)
+## Abfahrtsmonitor (Raspberry Pi 1 + 2,8" SPI TFT)
 
 Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den Münchner Nahverkehr (MVG), den Karlsruher Verkehrsverbund (KVV) oder den RVF (Regio Verkehr Freiburg) entwickelt für einen **Raspberry Pi 1** mit einem **320 × 240 SPI-TFT-Touchscreen** (z. B. Watterott RPi-Display mit `fb_ili9341` und `ads7846`).
 
