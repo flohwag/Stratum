@@ -1,5 +1,6 @@
 """KVV-Abfahrtsdisplay fuer Raspberry Pi + Watterott RPi-Display (320x240, fbtft) & Webserver.
 
+Portierung der Idee von Fluddel94/MVG_Abfahrtsdisplay_E290 (ESP32/E-Ink) nach Python
 Angepasst fuer den Karlsruher Verkehrsverbund (KVV / EFA-API) und Open-Meteo (Wetter).
 
 Abhaengigkeit: python3-pil, fonts-dejavu-core   (sudo apt install python3-pil fonts-dejavu-core)
