@@ -6,26 +6,28 @@ Nutzt die inoffizielle MVG-API (nur privat/gemaessigt nutzen!) und Open-Meteo (W
 
 Abhaengigkeit: python3-pil, fonts-dejavu-core   (sudo apt install python3-pil fonts-dejavu-core)
 
-Bildschirme (nach links/rechts wischen):  Haltestelle 1 -> [Haltestelle 2] -> Wetter -> (von vorn)
+Bildschirme (links/rechts antippen):  Haltestelle 1 -> [Haltestelle 2] -> Wetter -> (von vorn)
 Bedienung am Touchscreen (oder Maus im Fenster / Pfeiltasten):
-  nach links/rechts wischen -> naechster/vorheriger Bildschirm (nach 2 min zurueck auf den ersten)
-  nach oben/unten wischen   -> Abfahrten Seite 2 / Seite 1
-  kurz antippen             -> Seite 2 <-> Seite 1 (wie Wischen nach oben/unten)
+  links / rechts antippen   -> vorheriger/naechster Bildschirm (nach 2 min zurueck auf den ersten)
+  Mitte antippen            -> Abfahrten Seite 2 <-> Seite 1
   2 s halten                -> Statusseite fuer 60 s, erneut halten = zurueck
 Optionaler Taster an GPIO22 (BUTTON_GPIO): kurz = Seite wechseln, lang = Status.
 Nachtmodus: 22:00-06:00 (Sa/So morgens bis 08:30) ist das Display dunkel; Antippen macht es
   fuer WAKE_SECONDS wieder hell (die Beruehrung zaehlt dabei nur als "aufwecken").
+Netzfehler: Bei kurzen Aussetzern bleiben die letzten Abfahrten stehen (Uhr wird orange); eine
+  Fehlerseite erscheint erst, wenn die Daten aelter als STALE_SECONDS sind.
 
 Aufruf:
   python3 mvg_display.py                         # Dauerbetrieb, schreibt auf /dev/fb1
   python3 mvg_display.py --demo --window         # Fenster am PC, Maus = Touch (Beispieldaten)
   python3 mvg_display.py --demo --preview a.png  # nur PNG erzeugen
-      [--screen N] [--page N] [--gestures swipe_left,swipe_up,...] [--ticker-time S]
+      [--screen N] [--page N] [--gestures tap_right,tap_center,...] [--ticker-time S]
       [--at "2026-12-05 07:00"]   # Uhrzeit vortaeuschen (Nachtmodus testen)
   python3 mvg_display.py --touch-test            # am Pi: Touch-Rohwerte und erkannte Gesten ausgeben
   python3 mvg_display.py --benchmark             # Zeichen-/Umrechnungszeiten messen (am Pi ausfuehren)
+  python3 mvg_display.py --memtest               # Speicherverbrauch pro Programmteil messen (Leck suchen)
 """
-import argparse, glob, gzip, http.client, json, math, os, queue, re, socket, struct, sys, threading, time
+import argparse, gc, glob, gzip, http.client, json, math, os, queue, re, socket, ssl, struct, sys, threading, time
 from urllib.parse import urlsplit, urljoin
 from array import array
 from datetime import datetime, timedelta
@@ -33,13 +35,14 @@ from functools import lru_cache
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 # ---------------- Einstellungen ----------------
-STATIONS = [   # erste Haltestelle = Startbildschirm; zweite einfach entkommentieren/eintragen
-               {"name": "Kolumbusplatz", "id": "de:09162:160", "types": "UBAHN,BUS"},
-               {"name": "Taubenstraße", "id": "de:09162:117", "types": "BUS"},
+STATIONS = [   # erste Haltestelle = Startbildschirm
+    {"name": "Kolumbusplatz", "id": "de:09162:160", "types": "UBAHN,BUS"},
+    {"name": "Taubenstraße", "id": "de:09162:117", "types": "BUS"},
 ]
 TRANSPORT_TYPES = "SBAHN,UBAHN,TRAM,BUS,REGIONAL_BUS,BAHN"   # Standard, pro Haltestelle ueberschreibbar ("types")
 ROWS = 7                                  # Anzahl angezeigter Abfahrten
 UPDATE_SECONDS = 60
+STALE_SECONDS = 300                       # aelter als das: bei Abruffehlern Fehlerseite statt alter Daten
 SHOW_WEATHER = True                       # Wetterseite
 WEATHER = {"name": "München", "lat": 48.137, "lon": 11.575}
 WEATHER_INTERVAL = 900                    # Sekunden zwischen Wetter-Abrufen
@@ -47,11 +50,13 @@ SCREEN_TIMEOUT = 120                      # Sekunden, dann zurueck auf Bildschir
 PAGE_TIMEOUT = 30                         # Sekunden bis zurueck auf Seite 1 der Abfahrten
 STATUS_TIMEOUT = 60
 LONG_PRESS = 2.0
-SWIPE_MIN = 0.20                          # Mindest-Wischweg (Anteil der Bildschirmbreite/-hoehe)
+SWIPE_MIN = 0.20                          # Mindest-Wischweg (nur Fenster-Modus/Long-Press-Pruefung)
 BUTTON_GPIO = 22                          # SW1 auf dem RPi-Display v10 (BCM-Nummer); None = aus
 USE_TOUCH = True                          # Touchscreen (ADS7846) als Eingabe nutzen
 TOUCH_MAX = 4095                          # Wertebereich des ADS7846 (12 Bit)
-TOUCH_SWAP_XY, TOUCH_INVERT_X, TOUCH_INVERT_Y = False, False, False   # falls Wischrichtung nicht stimmt
+TOUCH_X_MIN, TOUCH_X_MAX = 300, 3800      # Rohwerte-Kalibrierung X (bei Bedarf anpassen)
+TOUCH_Y_MIN, TOUCH_Y_MAX = 300, 3800      # Rohwerte-Kalibrierung Y (bei Bedarf anpassen)
+TOUCH_SWAP_XY, TOUCH_INVERT_X, TOUCH_INVERT_Y = True, False, True     # falls Touchrichtung nicht stimmt
 FRAMEBUFFER = "/dev/fb1"                  # Watterott-Display (fb0 = HDMI)
 
 NIGHT_MODE = True                         # Display nachts dunkel (Hintergrundbeleuchtung aus)
@@ -60,8 +65,9 @@ NIGHT_END_WEEKDAY = (6, 0)                # Morgen von Mo-Fr: ab hier wieder hel
 NIGHT_END_WEEKEND = (8, 30)               # Morgen von Sa/So: ab hier wieder hell
 WAKE_SECONDS = 30                         # Antippen in der Nacht: so lange hell, dann wieder dunkel
 NIGHT_UPDATE_SECONDS = 300                # nachts seltener abrufen (spart Strom/Last)
-BACKLIGHT_SYSFS = "/sys/class/backlight"  # Beleuchtung bevorzugt ueber den Kernel schalten ...
-BACKLIGHT_GPIO = 18                       # ... sonst direkt ueber GPIO18 (RPi-Display); None = nur schwarz malen
+BACKLIGHT_MODE = "gpio"                   # "gpio" (GPIO18, bei dir bewaehrt) | "sysfs" | "auto" (erst sysfs, dann gpio) | "off" (nur schwarz malen)
+BACKLIGHT_SYSFS = "/sys/class/backlight"  # fuer "sysfs"/"auto"
+BACKLIGHT_GPIO = 18                       # fuer "gpio"/"auto" (RPi-Display: high = an)
 
 SHOW_TICKER = True                        # Stoerungsleiste ein/aus
 TICKER_TYPES = {"INCIDENT", "EARLY_TERMINATION"}   # Meldungstypen, die angezeigt werden (INFO nicht)
@@ -86,17 +92,13 @@ WEATHER_API = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
                "&timezone=auto&forecast_days=4")
 
-# ---- Linienfarben (Hex, wie im Liniennetz). Eintrag mit zwei Farben = diagonal geteiltes Symbol
-# (erste Farbe links oben, zweite rechts unten).
-# S1-S8: laut Wikipedia-Datenmodul "Munich S-Bahn". S20, U-Bahn, Tram, Bus: aus dem Gedaechtnis
-# bzw. naeherungsweise - bei Abweichungen einfach hier anpassen.
 LINE_COLORS = {
     "S1": "19BBE7", "S2": "78B82C", "S3": "961B81", "S4": "E30614", "S5": "00517F",
     "S6": "00975F", "S7": "943226", "S8": "F0AB00", "S20": "F26B8F",
     "U1": "52822F", "U2": "C20831", "U3": "EC6726", "U4": "00A984", "U5": "BC7A00",
     "U6": "0065AE", "U7": ("52822F", "C20831"), "U8": ("C20831", "EC6726"),
 }
-TYPE_COLORS = {   # Rueckfall, wenn die Linie oben nicht steht (Tram, Bus, Regionalzug ...)
+TYPE_COLORS = {
     "SBAHN": "00975F", "UBAHN": "0065AE", "TRAM": "D82020",
     "BUS": "005262", "REGIONAL_BUS": "005262", "BAHN": "6E6E6E", "SEV": "E08A00",
 }
@@ -109,7 +111,6 @@ def hex2rgb(h):
 
 
 def line_style(label, ttype, sev=False):
-    """-> (liste_von_1_oder_2_farben, textfarbe)"""
     c = LINE_COLORS.get(str(label).upper().replace(" ", ""))
     if c is None:
         c = "E08A00" if sev else TYPE_COLORS.get(ttype, "6E6E6E")
@@ -125,7 +126,7 @@ def load_font(candidates, size):
             return ImageFont.truetype(c, size)
         except OSError:
             pass
-    return ImageFont.load_default(size)   # Pillow >= 10.1
+    return ImageFont.load_default(size)
 
 
 class HttpStatusError(OSError):
@@ -133,22 +134,35 @@ class HttpStatusError(OSError):
 
 
 _conns, _conn_lock = {}, threading.Lock()
+_ssl_ctx = None
+
+
+def ssl_context():
+    """Ein einziger SSL-Kontext fuer alle Verbindungen (statt bei jedem Neuaufbau einen neuen anzulegen und das
+    CA-Verzeichnis neu zu laden - das kostet auf dem Pi 1 Zeit und Speicher)."""
+    global _ssl_ctx
+    if _ssl_ctx is None:
+        _ssl_ctx = ssl.create_default_context()
+    return _ssl_ctx
 
 
 def http_json(url, _depth=0):
-    """GET + JSON. Die Verbindung bleibt offen und wird wiederverwendet (spart auf dem Pi 1 den teuren
-    TLS-Aufbau bei jedem Abruf); Antworten werden gzip-komprimiert angefordert."""
+    """GET + JSON. Verbindung bleibt offen (spart TLS-Aufbau); bei Aussetzern (z.B. Namensaufloesung)
+    wird bis zu 3x versucht. Fehlermeldungen nennen den Server."""
     u = urlsplit(url)
     key = (u.scheme, u.netloc)
     path = (u.path or "/") + ("?" + u.query if u.query else "")
     hdr = {"User-Agent": "Mozilla/5.0 (private departure display)", "Accept": "application/json",
            "Accept-Encoding": "gzip"}
     with _conn_lock:
-        for attempt in (0, 1):                 # 2. Versuch: Verbindung war inzwischen serverseitig geschlossen
+        for attempt in range(3):
             conn = _conns.get(key)
             if conn is None:
-                cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-                conn = _conns[key] = cls(u.netloc, timeout=15)
+                if u.scheme == "https":
+                    conn = http.client.HTTPSConnection(u.netloc, timeout=15, context=ssl_context())
+                else:
+                    conn = http.client.HTTPConnection(u.netloc, timeout=15)
+                _conns[key] = conn
             try:
                 conn.request("GET", path, headers=hdr)
                 r = conn.getresponse()
@@ -158,12 +172,14 @@ def http_json(url, _depth=0):
             except (http.client.HTTPException, OSError) as e:
                 conn.close()
                 _conns.pop(key, None)
-                if attempt == 1 or isinstance(e, socket.timeout):
-                    raise
+                if attempt == 2 or isinstance(e, socket.timeout):
+                    raise OSError("%s: %s" % (u.netloc, e)) from e
+                if isinstance(e, socket.gaierror):       # DNS-Aussetzer: kurz warten, dann nochmal
+                    time.sleep(2)
     if status in (301, 302, 307, 308) and loc and _depth < 3:
         return http_json(urljoin(url, loc), _depth + 1)
     if status >= 400:
-        raise HttpStatusError("HTTP %d" % status)
+        raise HttpStatusError("%s: HTTP %d" % (u.netloc, status))
     if enc == "gzip":
         body = gzip.decompress(body)
     return json.loads(body.decode("utf-8"))
@@ -223,14 +239,12 @@ def deg(v):
 
 
 def draw_weather_icon(img, cx, cy, s, kind, is_day=True):
-    """Zeichnet ein Wettersymbol auf ein Bild."""
     ic = weather_icon_image(s, kind, is_day)
     img.paste(ic, (cx - s // 2, cy - s // 2), ic)
 
 
 @lru_cache(maxsize=64)
 def weather_icon_image(s, kind, is_day=True):
-    """Wettersymbol als RGBA-Bild (vierfach gross gezeichnet und herunterskaliert -> glatte Kanten)."""
     k = 4
     S = s * k
     ic = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -285,7 +299,7 @@ def render_weather(size, wx, err, dots):
     img = Image.new("RGB", size, BG)
     d = ImageDraw.Draw(img)
     f, fb, fs = load_font(FONT_REG, 15), load_font(FONT_BOLD, 15), load_font(FONT_REG, 12)
-    header(d, size, "Wetter " + WEATHER["name"], dots=dots)
+    header(d, size, "Wetter " + WEATHER["name"], dots=dots, stale=bool(err and wx is not None))
     if wx is None:
         d.text((6, 44), "Fehler beim Abruf:" if err else "Lade Wetterdaten ...", font=fb, fill=RED if err else DIM)
         if err:
@@ -318,7 +332,6 @@ def render_weather(size, wx, err, dots):
 
 # ---------------- Beispieldaten ----------------
 def demo_messages():
-    """Simulierte allgemeine Meldungen (Form wie /messages; Inhalt erfunden)."""
     return [{"type": "INCIDENT", "provider": "DB", "title": "S-Bahn-Stammstrecke: Stellwerksst\u00f6rung zwischen "
              "Ostbahnhof und Hauptbahnhof, Verz\u00f6gerungen und Ausf\u00e4lle auf allen Linien",
              "lines": [{"label": "S1", "transportType": "SBAHN"}, {"label": "S8", "transportType": "SBAHN"}]},
@@ -339,7 +352,6 @@ def demo_marienplatz():
 
 
 def demo_kolumbus():
-    """Simulierte Abfahrten am Kolumbusplatz (U1/U2, Verstaerker U7/U8, Bus). Alles erfunden."""
     now = int(time.time() * 1000)
     m_u = [{"type": "INCIDENT", "text": "Versp\u00e4tungen wegen Fahrzeugst\u00f6rung am Sendlinger Tor"}]
     m_bus = [{"type": "INCIDENT", "text": "Umleitung wegen Baustelle, Haltestelle Kolumbusplatz wird nicht bedient"}]
@@ -407,7 +419,6 @@ def is_sbahn_line(l):
 
 
 def sbahn_texts(msgs):
-    """S-Bahn-Stoerungen (z.B. Stammstrecke) aus dem allgemeinen /messages-Endpunkt."""
     out = []
     for m in msgs or []:
         if not isinstance(m, dict) or (TICKER_TYPES and m.get("type") not in TICKER_TYPES):
@@ -424,8 +435,6 @@ def sbahn_texts(msgs):
 
 
 def ticker_text(deps, global_msgs=()):
-    """Meldungen zu den Abfahrten dieser Haltestelle (U-Bahn, Bus, ...), gruppiert nach Text
-    ('U1/U2: ...'), dazu ausgefallene Fahrten und optional S-Bahn-Stammstreckenmeldungen."""
     groups = {}
     near = upcoming(deps)[:ROWS * 2]
     for dep in near:
@@ -446,7 +455,6 @@ def ticker_text(deps, global_msgs=()):
 
 
 class Ticker:
-    """Rendert die Stoerungsleiste; bei langem Text als Endlos-Laufschrift."""
     ICON_W = 24
 
     def __init__(self, width):
@@ -465,13 +473,11 @@ class Ticker:
         tw = int(d.textlength(text, font=self.font))
         avail = self.w - self.ICON_W - 4
         y = (self.h - 13) // 2 - 2
-        if tw <= avail:                        # passt: stehender Text
+        if tw <= avail:
             self.cycle = 0
             self.wide = Image.new("RGB", (avail, self.h), ORANGE)
             ImageDraw.Draw(self.wide).text((0, y), text, font=self.font, fill=BLACK)
-            self._prepare_raw()
-            return
-        else:                                  # zu lang: Text zweimal nebeneinander, Fenster wandert
+        else:
             self.cycle = tw + TICKER_GAP
             self.wide = Image.new("RGB", (self.cycle + avail, self.h), ORANGE)
             dd = ImageDraw.Draw(self.wide)
@@ -491,13 +497,11 @@ class Ticker:
         img = Image.new("RGB", (self.ICON_W, self.h), ORANGE)
         d = ImageDraw.Draw(img)
         cy = self.h // 2
-        d.polygon([(12, cy - 8), (3, cy + 7), (21, cy + 7)], fill=BLACK)  # Warndreieck
+        d.polygon([(12, cy - 8), (3, cy + 7), (21, cy + 7)], fill=BLACK)
         d.text((12, cy + 2), "!", font=load_font(FONT_BOLD, 10), fill=ORANGE, anchor="mm")
         return img
 
     def _prepare_raw(self):
-        """Text und Symbol einmal ins Display-Format (RGB565) umrechnen - pro Bild werden dann nur noch
-        Byte-Ausschnitte zusammengesetzt (auf dem Pi 1 viel schneller als jedes Bild neu zu rechnen)."""
         wd, h = self.wide.width, self.h
         data = to_rgb565(self.wide)
         self._wide_rows = [data[y * wd * 2:(y + 1) * wd * 2] for y in range(h)]
@@ -514,7 +518,6 @@ class Ticker:
         return img
 
     def frame_raw(self, t):
-        """Wie frame(), aber direkt als RGB565-Bytes fuer den Framebuffer."""
         avail = self.w - self.ICON_W - 4
         off = int(t * TICKER_SPEED) % self.cycle if self.cycle else 0
         a, b = off * 2, (off + avail) * 2
@@ -522,7 +525,7 @@ class Ticker:
 
 
 # ---------------- Zeichnen ----------------
-def header(d, size, title, page=0, dots=None):
+def header(d, size, title, page=0, dots=None, stale=False):
     w = size[0]
     fb, fs = load_font(FONT_BOLD, 15), load_font(FONT_REG, 11)
     d.rectangle([0, 0, w, 27], fill=(30, 30, 30))
@@ -534,16 +537,15 @@ def header(d, size, title, page=0, dots=None):
             d.ellipse([x - 3, 11, x + 3, 17], fill=FG if i == cur else (90, 90, 90))
     if page:
         d.text((w - 62, 8), "Seite %d" % (page + 1), font=fs, fill=DIM, anchor="ra")
-    d.text((w - 6, 4), datetime.now().strftime("%H:%M"), font=fb, fill=FG, anchor="ra")
+    d.text((w - 6, 4), datetime.now().strftime("%H:%M"), font=fb, fill=ORANGE if stale else FG, anchor="ra")
 
 
 @lru_cache(maxsize=256)
 def badge_image(label, ttype, sev, w, h):
-    """Fertiges Linien-Symbol (RGBA, mit Beschriftung); wird nur einmal gezeichnet und dann wiederverwendet."""
     cols, tcol = line_style(label, ttype, sev)
-    k = 3 if len(cols) > 1 else 1                      # zweifarbig: dreifach gross zeichnen -> glatte Diagonale
+    k = 3 if len(cols) > 1 else 1
     badge = Image.new("RGB", (w * k, h * k), cols[0])
-    if len(cols) > 1:                                  # zweite Farbe: Dreieck rechts unten
+    if len(cols) > 1:
         ImageDraw.Draw(badge).polygon([(0, h * k), (w * k, 0), (w * k, h * k)], fill=cols[1])
         badge = badge.resize((w, h), Image.LANCZOS)
     mask = Image.new("L", (w * 4, h * 4), 0)
@@ -559,13 +561,13 @@ def draw_badge(img, x, y, w, h, label, ttype, sev, font=None):
     img.paste(b, (x, y), b)
 
 
-def render(deps, size, error=None, page=0, ticker_strip=None, title="", dots=None, loading=False):
+def render(deps, size, error=None, page=0, ticker_strip=None, title="", dots=None, loading=False, stale=False):
     w, h = size
     img = Image.new("RGB", size, BG)
     d = ImageDraw.Draw(img)
     f = load_font(FONT_REG, 15)
     fb = load_font(FONT_BOLD, 15)
-    header(d, size, title, page, dots)
+    header(d, size, title, page, dots, stale)
     if error:
         d.text((6, 40), "Fehler beim Abruf:", font=fb, fill=RED)
         d.text((6, 62), fit(d, str(error), f, w - 12), font=f, fill=DIM)
@@ -603,6 +605,18 @@ def render(deps, size, error=None, page=0, ticker_strip=None, title="", dots=Non
     return img
 
 
+def rss_mb():
+    """Speicherverbrauch dieses Prozesses in MB (aus /proc; None, wenn nicht verfuegbar)."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def status_lines(info, station_ids):
     fmt = lambda t: t.strftime("%d.%m. %H:%M:%S") if t else "-"
     cutoff = datetime.now() - timedelta(hours=24)
@@ -611,6 +625,7 @@ def status_lines(info, station_ids):
             ("Letzter Abruf", fmt(info["last_ok"])),
             ("Letztes Wetter", fmt(info["weather_ok"])),
             ("Fehler (24 h)", str(len(errs))),
+            ("Speicher", "%d MB" % rss_mb() if rss_mb() is not None else "-"),
             ("Stationen", ", ".join(station_ids))], len(errs)
 
 
@@ -623,18 +638,17 @@ def render_status(size, info, station_ids):
     header(d, size, "Status")
     lines, errs = status_lines(info, station_ids)
     for i, (k, v) in enumerate(lines):
-        d.text((6, 36 + i * 24), k, font=f, fill=DIM)
-        d.text((w - 6, 36 + i * 24), fit(d, v, fb, w - 130), font=fb,
+        d.text((6, 34 + i * 22), k, font=f, fill=DIM)
+        d.text((w - 6, 34 + i * 22), fit(d, v, fb, w - 130), font=fb,
                fill=RED if (k.startswith("Fehler") and errs) else FG, anchor="ra")
     if info["errors"]:
-        d.text((6, 166), "Letzter Fehler:", font=f, fill=DIM)
-        d.text((6, 188), fit(d, str(info["errors"][-1][1]), f, w - 12), font=f, fill=ORANGE)
+        d.text((6, 174), "Letzter Fehler:", font=f, fill=DIM)
+        d.text((6, 196), fit(d, str(info["errors"][-1][1]), f, w - 12), font=f, fill=ORANGE)
     return img
 
 
 # ---------------- Ausgabe ----------------
 def to_rgb565_slow(img):
-    """Referenz (reines Python, langsam) - nur fuer den Vergleich im --benchmark."""
     data = img.convert("RGB").tobytes()
     px = array("H", [((data[i] & 0xF8) << 8) | ((data[i + 1] & 0xFC) << 3) | (data[i + 2] >> 3)
                      for i in range(0, len(data), 3)])
@@ -643,15 +657,13 @@ def to_rgb565_slow(img):
     return px.tobytes()
 
 
-_LUT_R = [v & 0xF8 for v in range(256)]                     # High-Byte: rrrrr000
-_LUT_G_HI = [v >> 5 for v in range(256)]                    # High-Byte: 00000ggg
-_LUT_G_LO = [((v >> 2) & 7) << 5 for v in range(256)]       # Low-Byte:  ggg00000
-_LUT_B = [v >> 3 for v in range(256)]                       # Low-Byte:  000bbbbb
+_LUT_R = [v & 0xF8 for v in range(256)]
+_LUT_G_HI = [v >> 5 for v in range(256)]
+_LUT_G_LO = [((v >> 2) & 7) << 5 for v in range(256)]
+_LUT_B = [v >> 3 for v in range(256)]
 
 
 def to_rgb565(img):
-    """RGB -> RGB565 komplett in Pillow (C-Code): Kanaele per Tabelle umrechnen, Low-/High-Byte
-    als 'LA'-Bild verschraenken. Auf dem Pi 1 deutlich schneller als eine Python-Schleife."""
     r, g, b = img.convert("RGB").split()
     hi = ImageChops.add(r.point(_LUT_R), g.point(_LUT_G_HI))
     lo = ImageChops.add(g.point(_LUT_G_LO), b.point(_LUT_B))
@@ -674,8 +686,6 @@ class Framebuffer:
         self.f, self.w, self.prev = open(path, "r+b", buffering=0), size[0], None
 
     def full(self, img):
-        """Schreibt nur die Zeilen, die sich seit dem letzten Bild geaendert haben (z.B. nur die Kopfzeile
-        beim Minutenwechsel) - weniger Daten ueber SPI und weniger Umrechnung."""
         prev, self.prev = self.prev, img
         y0, y1 = 0, img.height
         if prev is not None and prev.size == img.size:
@@ -686,19 +696,18 @@ class Framebuffer:
         self.f.seek(y0 * self.w * 2)
         self.f.write(to_rgb565(img.crop((0, y0, img.width, y1))))
 
-    def strip(self, img, y):          # einen Streifen schreiben (Laufschrift)
-        self.prev = None              # Bildschirminhalt weicht vom letzten Vollbild ab -> naechstes Mal alles schreiben
+    def strip(self, img, y):
+        self.prev = None
         self.f.seek(y * self.w * 2)
         self.f.write(to_rgb565(img))
 
-    def strip_raw(self, data, y):     # dasselbe mit fertig umgerechneten Bytes
+    def strip_raw(self, data, y):
         self.prev = None
         self.f.seek(y * self.w * 2)
         self.f.write(data)
 
 
 def is_night(dt):
-    """Nachtzeit: ab NIGHT_START bis zum Morgen (Sa/So spaeter als Mo-Fr)."""
     t = (dt.hour, dt.minute)
     if t >= NIGHT_START:
         return True
@@ -706,22 +715,23 @@ def is_night(dt):
 
 
 class Backlight:
-    """Schaltet die Hintergrundbeleuchtung: erst ueber /sys/class/backlight, sonst direkt per GPIO."""
+    """Hintergrundbeleuchtung schalten; Art ueber BACKLIGHT_MODE ("gpio", "sysfs", "auto", "off")."""
 
     def __init__(self):
         self.sysfs, self.max, self.gpio = None, 1, None
-        if not NIGHT_MODE:
+        if not NIGHT_MODE or BACKLIGHT_MODE == "off":
             return
-        for p in sorted(glob.glob(os.path.join(BACKLIGHT_SYSFS, "*"))):
-            try:
-                with open(os.path.join(p, "max_brightness")) as fh:
-                    self.max = int(fh.read().strip() or 1)
-                if os.access(os.path.join(p, "brightness"), os.W_OK):
-                    self.sysfs = p
-                    return
-            except (OSError, ValueError):
-                continue
-        if BACKLIGHT_GPIO is not None:
+        if BACKLIGHT_MODE in ("sysfs", "auto"):
+            for p in sorted(glob.glob(os.path.join(BACKLIGHT_SYSFS, "*"))):
+                try:
+                    with open(os.path.join(p, "max_brightness")) as fh:
+                        self.max = int(fh.read().strip() or 1)
+                    if os.access(os.path.join(p, "brightness"), os.W_OK):
+                        self.sysfs = p
+                        return
+                except (OSError, ValueError):
+                    continue
+        if BACKLIGHT_MODE in ("gpio", "auto") and BACKLIGHT_GPIO is not None:
             try:
                 import RPi.GPIO as GPIO
                 GPIO.setwarnings(False)
@@ -744,20 +754,21 @@ class Backlight:
 
 
 # ---------------- Eingabe ----------------
-def classify(start, end, held):
-    """Geste aus Start-/Endpunkt (0..1, x nach rechts, y nach unten) und Haltedauer."""
-    dx, dy = end[0] - start[0], end[1] - start[1]
-    if max(abs(dx), abs(dy)) >= SWIPE_MIN:
-        if abs(dx) >= abs(dy):
-            return "swipe_left" if dx < 0 else "swipe_right"
-        return "swipe_up" if dy < 0 else "swipe_down"
+def classify_tap(pos, held):
+    """Nur kurzes Tippen (links/Mitte/rechts) und langes Druecken fuer die Statusseite."""
+    if held < 0.05:
+        return None
     if held >= LONG_PRESS:
         return "long"
-    return "short" if held >= 0.05 else None
+    x = pos[0]
+    if x < 0.22:
+        return "tap_left"
+    if x > 0.78:
+        return "tap_right"
+    return "tap_center"
 
 
 class Button:
-    """Pollt den Taster (aktiv low). Liefert 'short', 'long' oder None."""
     def __init__(self, pin):
         self.gpio = None
         self.down_at = None
@@ -785,14 +796,13 @@ class Button:
             return "long"
         elif not pressed and self.down_at is not None:
             held, fired, self.down_at = now - self.down_at, self.fired, None
-            if not fired and held >= 0.05:      # 50 ms Entprellung
+            if not fired and held >= 0.05:
                 return "short"
         return None
 
 
 class TouchButton:
-    """Touchscreen (/dev/input/eventN des ADS7846): Antippen, Halten und Wischen."""
-    FMT = "llHHi"   # struct input_event (passt sich 32/64 Bit an)
+    FMT = "llHHi"
 
     def __init__(self, debug=False):
         self.fd, self.debug = None, debug
@@ -823,14 +833,22 @@ class TouchButton:
                     return "/dev/input/event" + m.group(1)
         return None
 
+    @staticmethod
+    def _scale(val, vmin, vmax):
+        span = vmax - vmin
+        if span <= 0:
+            return 0.0
+        return min(max((val - vmin) / span, 0.0), 1.0)
+
     def norm(self):
-        x, y = self.cx / TOUCH_MAX, self.cy / TOUCH_MAX
+        x = self._scale(self.cx, TOUCH_X_MIN, TOUCH_X_MAX)
+        y = self._scale(self.cy, TOUCH_Y_MIN, TOUCH_Y_MAX)
         if TOUCH_SWAP_XY:
             x, y = y, x
         if TOUCH_INVERT_X:
-            x = 1 - x
+            x = 1.0 - x
         if TOUCH_INVERT_Y:
-            y = 1 - y
+            y = 1.0 - y
         return (x, y)
 
     def poll(self):
@@ -840,30 +858,33 @@ class TouchButton:
         while True:
             try:
                 data = os.read(self.fd, self.size)
-            except OSError:          # nichts (mehr) zu lesen
+            except OSError:
                 break
             if len(data) < self.size:
                 break
             sec, usec, etype, code, value = struct.unpack(self.FMT, data)
-            t = sec + usec / 1e6 if sec else time.time()        # Zeit des Ereignisses
-            if etype == 3 and code in (0, 1):                   # EV_ABS: ABS_X / ABS_Y
+            t = sec + usec / 1e6 if sec else time.time()
+            if etype == 3 and code in (0, 1):
                 if code == 0:
                     self.cx = value
                 else:
                     self.cy = value
+                if self.debug and self.cx is not None and self.cy is not None:
+                    print(f"  raw: x={self.cx} y={self.cy} -> norm={tuple(round(v, 3) for v in self.norm())}")
                 self.last_abs = t
                 if self.down_at is not None and self.start is None and None not in (self.cx, self.cy):
                     self.start = self.norm()
-            elif etype == 1 and code == 0x14A:                  # EV_KEY / BTN_TOUCH
+            elif etype == 1 and code == 0x14A:
                 if value == 1:
                     self.down_at, self.fired, self.start = t, False, None
                     if None not in (self.cx, self.cy) and abs(t - self.last_abs) < 0.1:
-                        self.start = self.norm()                # Koordinaten kamen schon vor dem Druck-Ereignis
+                        self.start = self.norm()
                 elif self.down_at is not None:
                     held, fired, start, self.down_at = t - self.down_at, self.fired, self.start, None
                     end = self.norm() if None not in (self.cx, self.cy) else None
                     if not fired:
-                        e = classify(start, end, held) if (start and end) else ("short" if held >= 0.05 else None)
+                        pos = end or start
+                        e = classify_tap(pos, held) if pos else ("short" if held >= 0.05 else None)
                         if self.debug:
                             print("losgelassen: Start=%s Ende=%s Dauer=%.2fs -> %s" % (
                                 tuple(round(v, 2) for v in start) if start else None,
@@ -881,9 +902,6 @@ class TouchButton:
 
 
 class Fetcher:
-    """Ruft Daten in einem Hintergrund-Thread ab, damit Anzeige und Touch nie auf das Netz warten.
-    Ein einziger Worker arbeitet die Auftraege nacheinander ab (schont den Pi 1)."""
-
     def __init__(self, sync=False):
         self.sync, self.lock, self.busy, self.results = sync, threading.Lock(), set(), []
         self.q = queue.Queue()
@@ -895,7 +913,7 @@ class Fetcher:
             if key in self.busy:
                 return
             self.busy.add(key)
-        if self.sync:                 # nur fuer --preview/--benchmark: sofort und blockierend
+        if self.sync:
             self._do(key, fn)
         else:
             self.q.put((key, fn))
@@ -922,15 +940,14 @@ class Fetcher:
 
 # ---------------- Anwendung ----------------
 class App:
-    """Zustand + Logik (Daten abrufen, Gesten, Bildschirmwechsel). Ausgabe machen main()/Fenster."""
-
     def __init__(self, size, demo=False, fixed_time=None, sync=False, fake_dt=None):
         self.size, self.demo, self.fixed_time = size, demo, fixed_time
-        self.fake_dt, self.t_ref = fake_dt, time.time()      # fake_dt: Uhrzeit vortaeuschen (nur zum Testen)
+        self.fake_dt, self.t_ref = fake_dt, time.time()
         self.awake_until, self.was_dark = 0.0, False
         self.fetcher = Fetcher(sync)
         src = DEMO_STATIONS if demo else STATIONS
-        self.stations = [dict(s, deps=[], err=None, last=0.0, ticker="", loaded=False) for s in src if s.get("id")]
+        self.stations = [dict(s, deps=[], err=None, last=0.0, ok_at=0.0, ticker="", loaded=False)
+                         for s in src if s.get("id")]
         self.show_weather = SHOW_WEATHER
         self.weather, self.weather_err, self.weather_last = None, None, 0.0
         self.gmsgs, self.gmsgs_last = (demo_messages() if demo else []), 0.0
@@ -940,10 +957,9 @@ class App:
         self.info = {"start": datetime.now(), "last_ok": None, "weather_ok": None, "errors": []}
         self.ticker = Ticker(size[0])
         self.version, self.last_key, self.t0 = 0, None, time.time()
-        self.raw_strips = False         # True: Laufschrift als fertige RGB565-Bytes liefern (Framebuffer)
-        self.keep_page = False          # nur fuer --preview: Seite/Bildschirm nicht per Timeout zuruecksetzen
+        self.raw_strips = False
+        self.keep_page = False
 
-    # -- Daten
     def _error(self, e):
         self.info["errors"] = (self.info["errors"] + [(datetime.now(), e)])[-50:]
 
@@ -952,11 +968,10 @@ class App:
         return (60 if night else 10) if err else (NIGHT_UPDATE_SECONDS if night else UPDATE_SECONDS)
 
     def refresh(self, now):
-        """Fertige Abrufe uebernehmen und faellige Abrufe in den Hintergrund schicken (blockiert nie)."""
         for key, val, err in self.fetcher.collect():
             self._apply(key, val, err)
         cur = self.screen if self.screen < len(self.stations) else None
-        for i in sorted(range(len(self.stations)), key=lambda i: i != cur):   # sichtbare Haltestelle zuerst
+        for i in sorted(range(len(self.stations)), key=lambda i: i != cur):
             st = self.stations[i]
             if st["last"] == 0.0 or now - st["last"] >= self.interval(now, st["err"]):
                 self.fetcher.submit(("station", i), st["demo"] if st.get("demo") else (lambda st=st: fetch(st)))
@@ -966,7 +981,7 @@ class App:
         if self.show_weather and (self.weather_last == 0.0 or
                                   now - self.weather_last >= (60 if self.weather_err else WEATHER_INTERVAL)):
             self.fetcher.submit("weather", demo_weather if self.demo else fetch_weather)
-        for key, val, err in self.fetcher.collect():      # (im Sync-Modus sofort fertig)
+        for key, val, err in self.fetcher.collect():
             self._apply(key, val, err)
 
     def _apply(self, key, val, err):
@@ -981,21 +996,21 @@ class App:
                 self.weather, self.weather_err, self.info["weather_ok"] = val, None, datetime.now()
         elif key == "messages":
             self.gmsgs_last = now
-            if not err:                          # S-Bahn-Meldungen sind optional - Fehler ignorieren
+            if not err:
                 self.gmsgs = val
                 for st in self.stations:
-                    st["ticker"] = ticker_text(st["deps"], self.gmsgs) if not st["err"] else ""
+                    if st["deps"]:
+                        st["ticker"] = ticker_text(st["deps"], self.gmsgs)
         else:
             st = self.stations[key[1]]
             st["last"], st["loaded"] = now, True
-            if err:                              # Netz/API-Fehler -> Fehleranzeige, weiter versuchen
+            if err:                              # alte Daten und Laufschrift bleiben stehen
                 st["err"] = err
                 self._error(err)
             else:
-                st["deps"], st["err"], self.info["last_ok"] = val, None, datetime.now()
-            st["ticker"] = ticker_text(st["deps"], self.gmsgs) if (SHOW_TICKER and not st["err"]) else ""
+                st["deps"], st["err"], st["ok_at"], self.info["last_ok"] = val, None, now, datetime.now()
+                st["ticker"] = ticker_text(st["deps"], self.gmsgs) if SHOW_TICKER else ""
 
-    # -- Eingabe
     def station(self):
         return self.stations[self.screen] if self.screen < len(self.stations) else None
 
@@ -1005,36 +1020,39 @@ class App:
         return datetime.fromtimestamp(now)
 
     def dark(self, now):
-        """Display soll jetzt dunkel sein (Nacht und nicht kurz zuvor angetippt)."""
         return NIGHT_MODE and now >= self.awake_until and is_night(self.local_dt(now))
 
     def handle(self, ev, now):
         if not ev:
             return
-        if self.dark(now):                         # Beruehrung in der Nacht: nur aufwecken, nichts ausloesen
+        if self.dark(now):
             self.awake_until = now + WAKE_SECONDS
             self.screen = self.page = 0
             self.status_until = 0.0
             self.last_key = None
             return
         if NIGHT_MODE and is_night(self.local_dt(now)):
-            self.awake_until = now + WAKE_SECONDS      # solange bedient wird, bleibt es hell
+            self.awake_until = now + WAKE_SECONDS
         self.last_key = None
         if ev == "long":
             self.status_until = 0.0 if self.status_until > now else now + STATUS_TIMEOUT
             return
-        if self.status_until > now:               # jede andere Eingabe schliesst die Statusseite
+        if self.status_until > now:
             self.status_until = 0.0
             return
-        if ev in ("swipe_left", "swipe_right") and self.n_screens > 1:
-            self.screen = (self.screen + (1 if ev == "swipe_left" else -1)) % self.n_screens
+        if ev in ("tap_left", "tap_right", "swipe_left", "swipe_right") and self.n_screens > 1:
+            step = 1 if ev in ("tap_right", "swipe_left") else -1
+            self.screen = (self.screen + step) % self.n_screens
             self.page = 0
             self.screen_until = now + SCREEN_TIMEOUT if self.screen else 0.0
-        elif ev in ("swipe_up", "swipe_down", "short") and self.station():
-            self.page = 1 if (ev == "swipe_up" or (ev == "short" and not self.page)) else 0
+        elif ev in ("tap_center", "swipe_up", "swipe_down", "short") and self.station():
+            if ev in ("tap_center", "short"):
+                self.page = 0 if self.page else 1
+            else:
+                self.page = 1 if ev == "swipe_up" else 0
             self.page_until = now + PAGE_TIMEOUT if self.page else 0.0
         if self.screen and SCREEN_TIMEOUT:
-            self.screen_until = now + SCREEN_TIMEOUT        # jede Eingabe verlaengert die Zeit
+            self.screen_until = now + SCREEN_TIMEOUT
 
     def update_timeouts(self, now):
         if not self.keep_page:
@@ -1043,17 +1061,15 @@ class App:
             if self.screen and SCREEN_TIMEOUT and now > self.screen_until:
                 self.screen, self.page, self.last_key = 0, 0, None
 
-    # -- Ausgabe
     def step(self, now):
-        """-> Liste von ('full', Bild) / ('strip', Bild, y) / ('backlight', an?); leer, wenn nichts zu tun ist."""
         self.refresh(now)
         if self.dark(now):
             if self.was_dark:
                 return []
             self.was_dark = True
-            return [("full", Image.new("RGB", self.size, BG)), ("backlight", False)]   # erst schwarz, dann Licht aus
+            return [("full", Image.new("RGB", self.size, BG)), ("backlight", False)]
         frames = self._step(now)
-        if self.was_dark:                          # aufgewacht: erst Bild, dann Licht an (kein Aufblitzen alter Inhalte)
+        if self.was_dark:
             self.was_dark, self.last_key = False, None
             frames = self._step(now) + [("backlight", True)]
         return frames
@@ -1064,18 +1080,24 @@ class App:
         st = self.station()
         self.ticker.set_text(st["ticker"] if st else "")
         show_status = self.status_until > now
-        use_ticker = self.ticker.active and not show_status and st is not None and not st["err"]
+        # Abruffehler: alte Daten weiter zeigen (Uhr orange); Fehlerseite nur ohne Daten oder wenn sie zu alt sind
+        err_show = None
+        if st and st["err"] and (not st["deps"] or now - st["ok_at"] > STALE_SECONDS):
+            err_show = st["err"]
+        stale = bool(st and st["err"] and err_show is None)
+        use_ticker = self.ticker.active and not show_status and st is not None and err_show is None
         tt = self.fixed_time if self.fixed_time is not None else now - self.t0
-        key = (show_status, self.screen, self.page, datetime.now().strftime("%H:%M"), self.version, use_ticker)
+        key = (show_status, self.screen, self.page, datetime.now().strftime("%H:%M"), self.version,
+               use_ticker, err_show is not None, stale)
         dots = (self.n_screens, self.screen)
         if key != self.last_key:
             self.last_key = key
             if show_status:
                 img = render_status(self.size, self.info, [s["id"] for s in self.stations])
             elif st:
-                img = render(st["deps"], self.size, st["err"], self.page,
+                img = render(st["deps"], self.size, err_show, self.page,
                              self.ticker.frame(tt) if use_ticker else None, st["name"], dots,
-                             loading=not st["loaded"])
+                             loading=not st["loaded"], stale=stale)
             else:
                 img = render_weather(self.size, self.weather, self.weather_err, dots)
             return [("full", img)]
@@ -1091,12 +1113,11 @@ class App:
 
 
 def run_window(app, scale=2):
-    """Fenster am PC: Maus ziehen = wischen, klicken = tippen, halten = Status; Pfeiltasten, Leertaste, S."""
     import tkinter as tk
     from PIL import ImageTk
     w, h = app.size
     root = tk.Tk()
-    root.title("MVG-Display (Maus: ziehen = wischen, halten = Status; Pfeiltasten)")
+    root.title("MVG-Display (Maus: links/Mitte/rechts tippen, halten = Status; Pfeiltasten)")
     label = tk.Label(root, bd=0)
     label.pack()
     state = {"base": None, "photo": None, "press": None}
@@ -1120,10 +1141,10 @@ def run_window(app, scale=2):
         p = state["press"]
         state["press"] = None
         if p and not p["fired"]:
-            app.handle(classify(p["p0"], pos(e), time.time() - p["t"]), time.time())
+            app.handle(classify_tap(pos(e), time.time() - p["t"]), time.time())
 
-    keymap = {"Right": "swipe_left", "Left": "swipe_right", "Up": "swipe_up", "Down": "swipe_down",
-              "space": "short", "s": "long"}
+    keymap = {"Left": "tap_left", "Right": "tap_right", "Up": "tap_center", "Down": "tap_center",
+              "space": "tap_center", "s": "long"}
     root.bind("<ButtonPress-1>", on_press)
     root.bind("<B1-Motion>", on_move)
     root.bind("<ButtonRelease-1>", on_release)
@@ -1154,7 +1175,6 @@ def run_window(app, scale=2):
 
 
 def benchmark():
-    """Misst Zeichnen und Umrechnen (am Pi ausfuehren und die Werte weitergeben)."""
     daytime = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
     app = App((320, 240), demo=True, sync=True, fake_dt=daytime)
     now = time.time()
@@ -1194,12 +1214,77 @@ def benchmark():
     print("Umrechnung neu == alt: ok")
 
 
+def memtest(rounds=100):
+    """Misst den Speicherverbrauch (RSS) nach jedem Programmteil. Wo er pro Runde deutlich waechst, sitzt das Leck.
+    Die Netzwerk-Teile brauchen Internet und rufen die erste Haltestelle aus STATIONS ab."""
+    def mem():
+        gc.collect()
+        return rss_mb() or 0.0
+
+    def phase(name, fn, n, every):
+        base = mem()
+        for i in range(1, n + 1):
+            fn(i)
+            if i % every == 0 or i == n:
+                cur = mem()
+                print("%-44s Runde %3d: %6.1f MB  (%+.1f MB seit Start des Teils)" % (name, i, cur, cur - base), flush=True)
+
+    print("Start: %.1f MB (Python %s)" % (mem(), sys.version.split()[0]))
+    app = App((320, 240), demo=True, sync=True, fake_dt=datetime.now().replace(hour=12, minute=0))
+    app.refresh(time.time())
+    n = rounds
+
+    def draw(i):
+        app.screen, app.last_key = i % 3, None
+        app.step(time.time() + i)
+    phase("1 Zeichnen (Haltestellen + Wetter)", draw, n, max(n // 4, 1))
+
+    img = next(fr[1] for fr in app.step(time.time() + 9999) if fr[0] == "full") if app.last_key is None else Image.new("RGB", (320, 240))
+    phase("2 Umrechnen aufs Display-Format", lambda i: to_rgb565(img), n * 3, max(n // 2, 1))
+
+    tk = Ticker(320)
+
+    def ticker(i):
+        tk.set_text("Meldung %d: %s" % (i, "Stoerung auf der Strecke " * (3 + i % 20)))
+        for k in range(20):
+            tk.frame_raw(i + k)
+    phase("3 Laufschrift (neuer Text + Bilder)", ticker, n, max(n // 4, 1))
+
+    def dep_url():
+        return API % (STATIONS[0]["id"], STATIONS[0].get("types", TRANSPORT_TYPES))
+
+    def net_keepalive(i):
+        http_json(dep_url())
+        time.sleep(1)
+
+    def net_reconnect(i):
+        for c in list(_conns.values()):
+            c.close()
+        _conns.clear()
+        http_json(dep_url())
+        time.sleep(1)
+    def net_oldstyle(i):                      # altes Verhalten: bei jedem Neuaufbau ein neuer SSL-Kontext
+        for c in list(_conns.values()):
+            c.close()
+        _conns.clear()
+        globals()["_ssl_ctx"] = None
+        http_json(dep_url())
+        time.sleep(1)
+    m = min(n, 40)
+    try:
+        phase("4 Abruf, Verbindung bleibt offen", net_keepalive, m, max(m // 4, 1))
+        phase("5 Abruf, neu verbinden (gemeinsamer Kontext)", net_reconnect, m, max(m // 4, 1))
+        phase("6 Abruf, neu verbinden + neuer Kontext (alt)", net_oldstyle, m, max(m // 4, 1))
+    except Exception as e:
+        print("Netzwerk-Teile uebersprungen:", e)
+    print("Fertig. Das Programmteil mit dem groessten Zuwachs pro Runde ist der Verdaechtige.")
+
+
 def touch_test():
-    """Am Pi: Touch-Rohwerte/Gesten ausgeben, um Wischrichtungen zu pruefen."""
     t = TouchButton(debug=True)
     if t.fd is None:
         sys.exit("Kein Touch-Geraet.")
-    print("Wische/tippe auf das Display (Strg+C beendet). Erwartet: links/rechts/oben/unten wie auf dem Display.")
+    print("Tippe auf das Display (links / Mitte / rechts; Strg+C beendet).")
     while True:
         e = t.poll()
         if e:
@@ -1215,17 +1300,20 @@ def main():
                     help="Beispieldaten (2 Haltestellen + Wetter) statt echter Abrufe")
     ap.add_argument("--screen", type=int, default=0, help="mit --preview: Bildschirm (0 = erster)")
     ap.add_argument("--page", type=int, default=0, help="mit --preview: Abfahrten-Seite (0 = erste)")
-    ap.add_argument("--gestures", default="", help="mit --preview: z.B. swipe_left,swipe_up (vor dem Rendern ausgefuehrt)")
+    ap.add_argument("--gestures", default="", help="mit --preview: z.B. tap_right,tap_center (vor dem Rendern ausgefuehrt)")
     ap.add_argument("--status", action="store_true", help="mit --preview: Statusseite rendern")
     ap.add_argument("--at", metavar="JJJJ-MM-TT HH:MM", help="Uhrzeit vortaeuschen (Nachtmodus testen)")
     ap.add_argument("--ticker-time", type=float, default=0.0, help="mit --preview: Laufschrift-Zeitpunkt in s")
     ap.add_argument("--benchmark", action="store_true", help="Zeichen-/Umrechnungszeiten messen")
+    ap.add_argument("--memtest", action="store_true", help="Speicherverbrauch pro Programmteil messen")
     ap.add_argument("--touch-test", action="store_true", help="Touch-Rohwerte und Gesten ausgeben (am Pi)")
     a = ap.parse_args()
     if a.touch_test:
         return touch_test()
     if a.benchmark:
         return benchmark()
+    if a.memtest:
+        return memtest()
     desktop = bool(a.preview or a.window)
     size = (320, 240) if desktop else fb_size()
     fake_dt = datetime.strptime(a.at, "%Y-%m-%d %H:%M") if a.at else None
@@ -1269,7 +1357,7 @@ def main():
                     fbdev.strip(fr[1], fr[2])
             time.sleep(0.03 if app.scrolling else (0.2 if app.was_dark else 0.05))
     finally:
-        backlight.set(True)               # beim Beenden Licht wieder an (sonst bleibt das Display dunkel)
+        backlight.set(True)
 
 
 if __name__ == "__main__":
