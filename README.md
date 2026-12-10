@@ -1,10 +1,10 @@
 # Abfahrtsmonitor (KVV, MVG & VAG)
 
-Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den öffentlichen Nahverkehr (**KVV**, **MVG** und **VAG**), basierend auf der Idee von Fluddel94/MVG_Abfahrtsdisplay_E290 (ESP32/E-Ink), portiert auf Python & entwickelt für den **Raspberry Pi 1** mit einem **320 × 240 SPI-TFT-Touchscreen** (`fb_ili9341` und `ads7846`).
+Ein ressourcenschonender Echtzeit-Abfahrtsmonitor für den öffentlichen Nahverkehr (**KVV**, **MVG** , **VAG Freiburg**, sowie **VGN Nürnberg**), basierend auf der Idee von Fluddel94/MVG_Abfahrtsdisplay_E290 (ESP32/E-Ink), portiert auf Python & entwickelt für den **Raspberry Pi 1** mit einem **320 × 240 SPI-TFT-Touchscreen** (`fb_ili9341` und `ads7846`).
 
 ## Features
 
-- **Multi-Verbund-Skripte:** Eigene Skripte für KVV (`kvv_display.py`), MVG (`mvg_display.py`) und VAG (`vag_display.py`).
+- **Multi-Verbund-Skripte:** Eigene Skripte für KVV (`kvv_display.py`), MVG (`mvg_display.py`) VAG Freiburg (`vag_display.py`), sowie VGN (Nürnberg).
 - **Echtzeit-Abfahrten & Linien-Badges:** Übersichtliche Darstellung von Linien, Zielen und Abfahrtszeiten inklusive gecachter Badges und Wettersymbole.
 - **Störungsticker & Teil-Updates:** Vorgerenderte RGB565-Streifen (`strip_raw`) aktualisieren nur den Ticker-Bereich unter der Kopfzeile, während Vollbilder über `ImageChops.difference()` auf den geänderten Bereich begrenzt werden.
 - **Touch-Navigation (Zonen & Long-Press):**
